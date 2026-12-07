@@ -15,48 +15,66 @@ from .exceptions import (
     PlatformNotSupportedError,
     ValidationError,
 )
+from .inspection import (
+    Bounds3D,
+    PartInspection,
+    StlInspection,
+    inspect_part,
+    inspect_stl,
+    require_stl_size,
+)
 from .part import Part
 from .plan import (
-    ApplyDeferredBores,
     AnnularSectorExtrude,
+    ApplyDeferredBores,
     CircleExtrude,
     CircularEdgeChamfer,
+    Coil,
     DeferredCenterBore,
     EnclosurePlan,
     FeaturePlan,
     MultiPartPlan,
     Operation,
-    OuterCylinder,
     OrientedRectangleExtrude,
+    OuterCylinder,
     PolygonExtrude,
     ProfileExtrude,
     RectangleExtrude,
     Shell,
+    TypedParameter,
 )
+from .profiles import rounded_frame_plan, rounded_plate_plan
 from .recipes import (
+    arca_swiss_qr_plate_plan,
     astro_controller_accessory_plans,
     astro_controller_enclosure_plan,
     astro_kit_addon_plans,
-    arca_swiss_qr_plate_plan,
     bahtinov_focusing_mask_plan,
     barn_door_star_tracker_plans,
     cable_clip_plan,
+    dew_heater_strap_holder_plan,
     dew_shield_plan,
-    dew_heater_strap_holder_plan,
-    dew_heater_strap_holder_plan,
     disk_plan,
     encoder_knob_plan,
     flanged_tube_plan,
     meade_lx50_rear_dust_cap_plan,
-    socket_depth_from_port_length,
-    tripod_mount_belt_clip_plan,
-    tripod_leg_clip_plan,
     power_bank_cradle_plan,
+    socket_depth_from_port_length,
+    tripod_leg_clip_plan,
+    tripod_mount_belt_clip_plan,
     tube_plan,
     washer_plan,
 )
 
 __all__ = [
+    "Bounds3D",
+    "PartInspection",
+    "StlInspection",
+    "inspect_part",
+    "inspect_stl",
+    "require_stl_size",
+    "rounded_frame_plan",
+    "rounded_plate_plan",
     "AutodeskPyInventorError",
     "ApplyDeferredBores",
     "AnnularSectorExtrude",
@@ -69,6 +87,7 @@ __all__ = [
     "barn_door_star_tracker_plans",
     "CircleExtrude",
     "CircularEdgeChamfer",
+    "Coil",
     "DeferredCenterBore",
     "EnclosurePlan",
     "EnclosureAssemblyPlan",
@@ -93,6 +112,7 @@ __all__ = [
     "ValidationError",
     "RectangleExtrude",
     "Shell",
+    "TypedParameter",
     "connect",
     "disk_plan",
     "flanged_tube_plan",
@@ -109,4 +129,4 @@ __all__ = [
     "washer_plan",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

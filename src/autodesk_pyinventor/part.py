@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .app import InventorApp
-from .exceptions import InventorPlanError
+from .exceptions import InventorDocumentError, InventorPlanError
+from .inspection import PartInspection, inspect_part
 from .plan import FeaturePlan
 from .recipes import disk_plan, flanged_tube_plan, tube_plan, washer_plan
 
@@ -35,7 +36,7 @@ class Part:
         name: str,
         path: str | Path,
         template: str | Path | None = None,
-    ) -> "Part":
+    ) -> Part:
         path_obj = Path(path)
         template_obj = Path(template) if template is not None else None
         document = app.new_part_document(name=name, path=path_obj, template=template_obj)
@@ -55,13 +56,13 @@ class Part:
         plan: FeaturePlan,
         path: str | Path,
         template: str | Path | None = None,
-    ) -> "Part":
+    ) -> Part:
         part = cls.new(app=app, name=plan.name, path=path, template=template)
         part.execute(plan)
         return part
 
     @classmethod
-    def dry_run(cls, *, name: str, path: str | Path | None = None) -> "Part":
+    def dry_run(cls, *, name: str, path: str | Path | None = None) -> Part:
         return cls(app=None, name=name, path=Path(path) if path is not None else None)
 
     def apply_plan(self, plan: FeaturePlan) -> None:
@@ -127,6 +128,12 @@ class Part:
         if self.app is None or self.document is None:
             raise InventorPlanError("Cannot save a part without an Inventor document.")
         self.app.backend.save_document(self.document)
+
+    def inspect(self, *, volume_precision: float = 0.001) -> PartInspection:
+        """Measure the open part without creating, updating or saving a document."""
+        if self.document is None:
+            raise InventorDocumentError("Cannot inspect a part without an open document.")
+        return inspect_part(self.document, volume_precision=volume_precision)
 
     def export_stl(
         self,

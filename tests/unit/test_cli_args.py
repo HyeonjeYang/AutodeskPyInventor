@@ -149,7 +149,16 @@ def test_cli_requires_output_for_real_execution(capsys: pytest.CaptureFixture[st
     assert "--output is required" in captured.err
 
 
-def test_cli_doctor_prints_diagnostics(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_doctor_prints_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def unavailable_import(name: str) -> object:
+        raise ImportError(name)
+
+    monkeypatch.setattr(cli, "WINDOWS_OS_NAME", "unit-test-not-windows")
+    monkeypatch.setattr(cli, "import_module", unavailable_import)
+    monkeypatch.setattr(cli, "connect", lambda **_: pytest.fail("COM must not start"))
     exit_code = main(["doctor"])
 
     captured = capsys.readouterr()

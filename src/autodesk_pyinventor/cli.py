@@ -464,16 +464,12 @@ def run_doctor(*, strict: bool = False) -> int:
 
     app: Any | None = None
     constants: Any | None = None
-    already_running = False
+    connection: InventorApp | None = None
     if is_windows and win32_client is not None:
         try:
-            win32_client.GetActiveObject("Inventor.Application")
-            already_running = True
-        except Exception:
-            already_running = False
-        try:
-            app = win32_client.gencache.EnsureDispatch("Inventor.Application")
-            constants = win32_client.constants
+            connection = connect(visible=False)
+            app = connection.raw
+            constants = connection.backend.constants
             add_check("Inventor COM", "connected", True)
         except Exception:
             add_check(
@@ -527,11 +523,10 @@ def run_doctor(*, strict: bool = False) -> int:
         "Current directory is not writable. Choose another output directory.",
     )
 
-    # The check above started a hidden Inventor if none was running; do not leave it behind.
-    if app is not None and not already_running:
+    # The shared connection tracks ownership and preserves reused user sessions.
+    if connection is not None:
         try:
-            if not bool(app.Visible):
-                app.Quit()
+            connection.quit_if_launched()
         except Exception:
             pass
 
@@ -551,9 +546,12 @@ def _inventor_version(app: Any | None) -> str | None:
     if app is None:
         return None
     for attribute in ("SoftwareVersion", "Version"):
-        value = getattr(app, attribute, None)
-        if value:
-            return str(value)
+        try:
+            value = getattr(app, attribute, None)
+            if value:
+                return str(value)
+        except Exception:
+            continue
     return None
 
 
