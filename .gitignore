@@ -57,3 +57,6 @@ secrets.yaml
 secrets.yml
 .aws/
 .azure/
+
+# Local telescope prototypes
+/projects/meade_lx50_dust_cap/
