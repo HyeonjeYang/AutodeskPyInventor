@@ -25,7 +25,38 @@ OldVersions/
 *.sat
 *.dwg
 *.dxf
+*.3mf
 
 # Only track the micro_drone_project example; ignore any other/future project folders
 projects/*
 !projects/micro_drone_project
+
+# Machine-local automation error logs
+local_errors/
+
+# Local configuration, tokens and private signing keys
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+.netrc
+_netrc
+credentials.json
+credentials.*.json
+service-account*.json
+api_keys.json
+secrets.json
+secrets.toml
+secrets.yaml
+secrets.yml
+.aws/
+.azure/
+
+# Local telescope prototypes
+/projects/meade_lx50_dust_cap/

@@ -3,20 +3,28 @@
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from .constants import (
     ASSEMBLY_DOCUMENT_TYPE,
+    CIRCLE_CURVE_TYPE,
     CUT_OPERATION,
+    FILE_BROWSE_IO_MECHANISM,
     INVENTOR_PROG_ID,
     JOIN_OPERATION,
+    NEGATIVE_EXTENT_DIRECTION,
     PART_DOCUMENT_TYPE,
     POSITIVE_EXTENT_DIRECTION,
+    STL_EXPORT_UNITS_MM,
+    STL_RESOLUTION_VALUES,
     STL_SUFFIX,
+    STL_TRANSLATOR_ADDIN_ID,
+    SYMMETRIC_EXTENT_DIRECTION,
     WINDOWS_OS_NAME,
     XY_WORK_PLANE_INDEX,
 )
@@ -31,20 +39,27 @@ from .exceptions import (
     PlatformNotSupportedError,
 )
 from .plan import (
-    ApplyDeferredBores,
     AnnularSectorExtrude,
+    ApplyDeferredBores,
     CircleExtrude,
+    CircularEdgeChamfer,
+    Coil,
     DeferredCenterBore,
     FeaturePlan,
-    OuterCylinder,
     OrientedRectangleExtrude,
+    OuterCylinder,
+    ParameterBinding,
     PolygonExtrude,
     ProfileExtrude,
     RectangleExtrude,
     Shell,
+    TypedParameter,
 )
-from .units import mm_to_cm, mm_radius
+from .units import mm_radius, mm_to_cm
 from .validation import path_with_suffix
+
+# GetActiveObject reports this HRESULT only when no active object is registered.
+_MK_E_UNAVAILABLE = -2147221021
 
 
 @dataclass
@@ -53,9 +68,17 @@ class InventorBackend:
 
     app: Any
     constants: Any
+    # True when connect() started this Inventor process rather than reusing one.
+    launched: bool = False
+    interface_cast: Any = None
+
+    def _as_interface(self, obj: Any, name: str) -> Any:
+        if self.interface_cast is not None:
+            return self.interface_cast(obj, name)
+        return _cast_to(obj, name)
 
     @classmethod
-    def connect(cls, *, visible: bool = True) -> "InventorBackend":
+    def connect(cls, *, visible: bool = True) -> InventorBackend:
         if os.name != WINDOWS_OS_NAME:
             raise PlatformNotSupportedError("Autodesk Inventor COM automation is Windows-only.")
 
@@ -72,17 +95,52 @@ class InventorBackend:
         # 1) Reuse an already-running Inventor instance if one exists (fast, avoids
         #    spawning a second copy of the application).
         app = None
+        cache_independent_reuse = False
         try:
             app = win32_client.GetActiveObject(INVENTOR_PROG_ID)
-            INV = getattr(win32_client, "constants", _inventor_fallback_constants())
         except Exception:
-            app = None
+            # GetActiveObject can find the running server, then fail while
+            # constructing a stale generated Python wrapper. Query the ROT
+            # without that cache before deciding that no server is running.
+            try:
+                active_unknown = pythoncom.GetActiveObject(INVENTOR_PROG_ID)
+            except Exception as raw_exc:
+                if getattr(raw_exc, "hresult", None) != _MK_E_UNAVAILABLE:
+                    raise InventorConnectionError(
+                        "Could not determine whether Inventor is already running. "
+                        "No new instance was launched. "
+                        f"Original COM error: {raw_exc}"
+                    ) from raw_exc
+                app = None
+            else:
+                try:
+                    dispatch = active_unknown.QueryInterface(pythoncom.IID_IDispatch)
+                    app = win32_client.dynamic.DumbDispatch(dispatch)
+                except Exception as raw_exc:
+                    # A server is present: another launch would conceal the
+                    # connection failure and risk a duplicate Inventor process.
+                    raise InventorConnectionError(
+                        "Found a running Inventor, but cache-independent attachment failed. "
+                        "No new instance was launched. "
+                        f"Original COM error: {raw_exc}"
+                    ) from raw_exc
+                cache_independent_reuse = True
 
-        if app is None:
+        launched = app is None
+        if app is not None:
+            # GetActiveObject can return a late-bound wrapper without loading its
+            # type library. Cache failures must not turn reuse into a new launch.
+            if not cache_independent_reuse:
+                try:
+                    app = win32_client.gencache.EnsureDispatch(app)
+                except Exception:
+                    pass
+            INV = _available_inventor_constants(win32_client)
+        else:
             # 2) Launch a new instance via the cached type library (gives named constants).
             try:
                 app = win32_client.gencache.EnsureDispatch(INVENTOR_PROG_ID)
-                INV = win32_client.constants
+                INV = _available_inventor_constants(win32_client)
             except Exception as ensure_exc:
                 # 3) Fall back to late-bound dispatch if the gen_py cache is broken/stale;
                 #    named constants aren't available here, so use our own fallback enum.
@@ -96,14 +154,47 @@ class InventorBackend:
                     ) from dynamic_exc
 
         try:
-            app.Visible = visible
+            # A reused session belongs to the user: it may be shown, never hidden.
+            if launched or visible:
+                app.Visible = visible
         except Exception as exc:
             raise InventorConnectionError(
                 "Connected to Inventor, but could not set visibility. "
                 f"Original COM error: {exc}"
             ) from exc
 
-        return cls(app=app, constants=INV)
+        return cls(app=app, constants=INV, launched=launched)
+
+    def quit_if_launched(self) -> bool:
+        """Quit Inventor only if this connection started it; never quit a reused session.
+
+        A hidden Inventor started through COM is not registered for GetActiveObject, so
+        later connections cannot reuse it, and it keeps running after Python exits.
+        """
+
+        if not self.launched:
+            return False
+        # Quit() can return while Inventor is still registered as a running COM
+        # server. Capture its process before Quit invalidates MainFrameHWND.
+        exit_wait = _capture_inventor_exit_wait(self.app)
+        try:
+            try:
+                self.app.Quit()
+            except Exception as exc:
+                raise InventorConnectionError(
+                    f"Could not quit the Inventor instance this connection started. "
+                    f"Original COM error: {exc}"
+                ) from exc
+            self.launched = False
+            if exit_wait is not None:
+                _wait_for_inventor_exit(*exit_wait)
+            return True
+        finally:
+            if exit_wait is not None:
+                try:
+                    exit_wait[0].Close()
+                except Exception:
+                    pass
 
     def new_part_document(
         self,
@@ -143,10 +234,14 @@ class InventorBackend:
     def execute_plan(self, document: Any, plan: FeaturePlan) -> None:
         plan.validate()
         self._add_user_parameters(document, plan.parameters)
+        self._add_typed_user_parameters(document, plan.typed_parameters)
         # A center bore is recorded but not cut until ApplyDeferredBores runs, so it can
         # be sized against the smallest outer cylinder joined earlier in the same plan.
         deferred_bore: DeferredCenterBore | None = None
-        bindings = {binding.operation_index: binding for binding in plan.parameter_bindings}
+        # One operation may carry several bindings (e.g. a circle's diameter and extent).
+        bindings: dict[int, list[ParameterBinding]] = {}
+        for binding in plan.parameter_bindings:
+            bindings.setdefault(binding.operation_index, []).append(binding)
         for operation_index, operation in enumerate(plan.operations):
             feature: Any | None = None
             if isinstance(operation, OuterCylinder):
@@ -174,9 +269,12 @@ class InventorBackend:
                 feature = self._add_profile_extrude(document, operation)
             elif isinstance(operation, Shell):
                 feature = self._add_shell(document, operation)
-            binding = bindings.get(operation_index)
-            if binding is not None:
-                self._bind_feature_parameter(feature, binding.expression)
+            elif isinstance(operation, CircularEdgeChamfer):
+                feature = self._add_circular_edge_chamfer(document, operation)
+            elif isinstance(operation, Coil):
+                feature = self._add_coil(document, operation)
+            for binding in bindings.get(operation_index, []):
+                self._bind_feature_parameter(feature, binding.expression, target=binding.target)
 
     def _add_user_parameters(self, document: Any, parameters: dict[str, float]) -> None:
         if not parameters:
@@ -194,28 +292,119 @@ class InventorBackend:
                 f"Could not create Inventor UserParameters. Original COM error: {exc}"
             ) from exc
 
-    def _bind_feature_parameter(self, feature: Any | None, expression: str) -> None:
+    def _add_typed_user_parameters(
+        self, document: Any, parameters: dict[str, TypedParameter]
+    ) -> None:
+        if not parameters:
+            return
+        try:
+            user_parameters = document.ComponentDefinition.Parameters.UserParameters
+            for name, specification in parameters.items():
+                try:
+                    existing = user_parameters.Item(name)
+                except Exception:
+                    existing = None
+                if specification.units == "text":
+                    if existing is None:
+                        user_parameters.AddByValue(
+                            name, specification.value, self._constant("kTextUnits")
+                        )
+                    else:
+                        existing.Value = specification.value
+                else:
+                    expression = f"{specification.value:.17g} {specification.units}"
+                    if existing is None:
+                        user_parameters.AddByExpression(name, expression, specification.units)
+                    else:
+                        existing.Expression = expression
+        except Exception as exc:
+            raise InventorGeometryError(
+                f"Could not create or update typed UserParameters. Original COM error: {exc}"
+            ) from exc
+
+    def _bind_feature_parameter(
+        self,
+        feature: Any | None,
+        expression: str,
+        *,
+        target: str = "extent",
+    ) -> None:
         if feature is None:
             raise InventorGeometryError(
-                f"Could not bind feature extent to parameter expression {expression!r}."
+                f"Could not bind feature {target} to parameter expression {expression!r}."
             )
-        for getter in (
-            lambda: feature.Extent.Distance,
-            lambda: feature.Definition.Extent.Distance,
-            lambda: feature.Definition.Distance,
-        ):
+        if target == "diameter":
+            self._bind_sketch_circle_diameter(feature, expression)
+            return
+        if target in ("pitch", "revolutions"):
+            property_name = "Pitch" if target == "pitch" else "Revolution"
+            getters = (
+                lambda: getattr(feature.Extent, property_name),
+                lambda: getattr(
+                    self._as_interface(feature.Extent, "PitchAndRevolutionCoilExtent"),
+                    property_name,
+                ),
+            )
+        elif target == "distance":
+            getters = (
+                lambda: feature.Definition.Distance,
+                lambda: feature.Parameters.Item(1),
+            )
+        elif target == "extent":
+            # With early-bound (gencache) wrappers, ExtrudeFeature.Extent is typed as the
+            # PartFeatureExtent base class, which hides Distance until cast.
+            getters = (
+                lambda: feature.Extent.Distance,
+                lambda: self._as_interface(feature.Extent, "DistanceExtent").Distance,
+                lambda: feature.Definition.Extent.Distance,
+                lambda: self._as_interface(feature.Definition.Extent, "DistanceExtent").Distance,
+                lambda: feature.Definition.Distance,
+            )
+        else:
+            raise InventorPlanError(f"Unsupported parameter target={target!r}.")
+        for getter in getters:
             try:
                 getter().Expression = expression
                 return
             except Exception:
                 continue
         raise InventorGeometryError(
-            f"Inventor did not expose a distance parameter for expression {expression!r}."
+            f"Inventor did not expose a {target} parameter for expression {expression!r}."
         )
 
-    def save_document(self, document: Any) -> None:
+    def _bind_sketch_circle_diameter(self, feature: Any, expression: str) -> None:
+        """Ground the profile circle's center and drive its diameter by an expression."""
+
         try:
-            document.Save()
+            try:
+                sketch = feature.Profile.Parent
+            except Exception:
+                sketch = feature.Definition.Profile.Parent
+            if int(sketch.SketchCircles.Count) != 1:
+                raise InventorGeometryError(
+                    "A diameter binding needs a profile sketch with exactly one circle."
+                )
+            circle = sketch.SketchCircles.Item(1)
+            sketch.GeometricConstraints.AddGround(circle.CenterSketchPoint)
+            center = circle.CenterSketchPoint.Geometry
+            text_point = self.app.TransientGeometry.CreatePoint2d(
+                center.X + circle.Radius,
+                center.Y + circle.Radius,
+            )
+            dimension = sketch.DimensionConstraints.AddDiameter(circle, text_point)
+            dimension.Parameter.Expression = expression
+        except InventorGeometryError:
+            raise
+        except Exception as exc:
+            raise InventorGeometryError(
+                f"Could not bind sketch circle diameter to {expression!r}. "
+                f"Original COM error: {exc}"
+            ) from exc
+
+    def save_document(self, document: Any) -> None:
+        """Save only the explicit document; leave dirty dependents alone."""
+        try:
+            document.Save2(False)
         except Exception as exc:
             raise InventorDocumentError(
                 f"Could not save the Inventor document. Original COM error: {exc}"
@@ -223,28 +412,144 @@ class InventorBackend:
 
     def new_assembly_document(self) -> Any:
         try:
-            return self.app.Documents.Add(self._constant("kAssemblyDocumentObject"))
+            document = self.app.Documents.Add(self._constant("kAssemblyDocumentObject"))
+            # Early-bound Documents.Add returns the generic Document interface, which
+            # hides ComponentDefinition until cast.
+            return _cast_to(document, "AssemblyDocument")
         except Exception as exc:
             raise InventorDocumentError(
                 f"Could not create an Inventor assembly document. Original COM error: {exc}"
             ) from exc
 
     def close_document(self, document: Any, *, save_changes: bool = False) -> None:
+        """Close silently; Inventor's boolean means SkipSave, not save_changes."""
         try:
-            document.Close(save_changes)
+            if save_changes:
+                self.save_document(document)
+            document.Close(True)
         except Exception as exc:
             raise InventorDocumentError(
                 f"Could not close the Inventor document. Original COM error: {exc}"
             ) from exc
 
-    def export_stl(self, document: Any, path: str | Path) -> None:
+    def export_stl(
+        self,
+        document: Any,
+        path: str | Path,
+        *,
+        resolution: Literal["high", "medium", "low"] = "high",
+    ) -> None:
+        """Export a binary STL whose coordinates are in millimeters.
+
+        A plain ``SaveAs`` uses whatever units/resolution the STL translator last
+        saved, so the translator is driven with explicit options instead. If the
+        translator cannot be driven, fall back to ``SaveAs`` and warn.
+        """
+
         stl_path = path_with_suffix("path", Path(path), (STL_SUFFIX,))
+        if resolution not in STL_RESOLUTION_VALUES:
+            raise InventorPlanError(f"Unsupported STL resolution={resolution!r}.")
         stl_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._export_stl_with_translator(document, stl_path, resolution)
+            return
+        except Exception as translator_exc:
+            warnings.warn(
+                "Inventor STL translator options were unavailable; exported with "
+                "Document.SaveAs, which uses the translator's last saved units. "
+                f"Original COM error: {translator_exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         try:
             document.SaveAs(str(stl_path), True)
         except Exception as exc:
             raise InventorExportError(
                 f"Could not export STL to {stl_path}. Original COM error: {exc}"
+            ) from exc
+
+    def _export_stl_with_translator(
+        self,
+        document: Any,
+        stl_path: Path,
+        resolution: str,
+    ) -> None:
+        if stl_path.exists():
+            stl_path.unlink()
+        translator = self._as_interface(
+            self.app.ApplicationAddIns.ItemById(STL_TRANSLATOR_ADDIN_ID),
+            "TranslatorAddIn",
+        )
+        # An inactive translator accepts SaveCopyAs but silently writes nothing.
+        if not translator.Activated:
+            translator.Activate()
+        transient_objects = self.app.TransientObjects
+        context = transient_objects.CreateTranslationContext()
+        context.Type = self._optional_constant("kFileBrowseIOMechanism", FILE_BROWSE_IO_MECHANISM)
+        options = transient_objects.CreateNameValueMap()
+        if not translator.HasSaveCopyAsOptions(document, context, options):
+            raise InventorExportError("The STL translator did not provide export options.")
+        _set_name_value(options, "ExportUnits", STL_EXPORT_UNITS_MM)
+        _set_name_value(options, "Resolution", STL_RESOLUTION_VALUES[resolution])
+        _set_name_value(options, "OutputFileType", 0)  # binary
+        medium = transient_objects.CreateDataMedium()
+        medium.FileName = str(stl_path.resolve())
+        translator.SaveCopyAs(document, context, options, medium)
+        if not stl_path.exists():
+            raise InventorExportError(f"The STL translator did not write {stl_path}.")
+
+    def _add_circular_edge_chamfer(
+        self,
+        document: Any,
+        operation: CircularEdgeChamfer,
+    ) -> Any:
+        label = "circular edge chamfer"
+        try:
+            component_definition = document.ComponentDefinition
+            radius_cm = mm_to_cm(mm_radius(operation.edge_diameter_mm))
+            center_cm = (
+                mm_to_cm(operation.x_mm),
+                mm_to_cm(operation.y_mm),
+                mm_to_cm(operation.z_mm),
+            )
+            circle_curve = self._optional_constant("kCircleCurve", CIRCLE_CURVE_TYPE)
+            tolerance_cm = 1e-5
+            edges = self.app.TransientObjects.CreateEdgeCollection()
+            bodies = component_definition.SurfaceBodies
+            for body_index in range(1, int(bodies.Count) + 1):
+                body_edges = bodies.Item(body_index).Edges
+                for edge_index in range(1, int(body_edges.Count) + 1):
+                    edge = body_edges.Item(edge_index)
+                    if int(edge.GeometryType) != circle_curve:
+                        continue
+                    circle = edge.Geometry
+                    center = circle.Center
+                    normal = circle.Normal
+                    if (
+                        abs(float(circle.Radius) - radius_cm) <= tolerance_cm
+                        and abs(float(center.X) - center_cm[0]) <= tolerance_cm
+                        and abs(float(center.Y) - center_cm[1]) <= tolerance_cm
+                        and abs(float(center.Z) - center_cm[2]) <= tolerance_cm
+                        and abs(abs(float(normal.Z)) - 1.0) <= 1e-9
+                    ):
+                        edges.Add(edge)
+            if int(edges.Count) == 0:
+                raise InventorGeometryError(
+                    f"No circular edge of diameter {operation.edge_diameter_mm:g} mm at "
+                    f"({operation.x_mm:g}, {operation.y_mm:g}, {operation.z_mm:g}) mm to chamfer."
+                )
+            feature = component_definition.Features.ChamferFeatures.AddUsingDistance(
+                edges,
+                mm_to_cm(operation.distance_mm),
+            )
+            _try_set_attribute(feature, "Name", label)
+            return feature
+        except InventorGeometryError:
+            raise
+        except Exception as exc:
+            raise InventorGeometryError(
+                f"Could not create {label} of {operation.distance_mm:g} mm. "
+                f"Original COM error: {exc}"
             ) from exc
 
     def _add_outer_cylinder(self, document: Any, operation: OuterCylinder) -> Any:
@@ -600,6 +905,46 @@ class InventorBackend:
                 f"Could not create profile on {operation.plane}. Original COM error: {exc}"
             ) from exc
 
+    def _add_coil(self, document: Any, operation: Coil) -> Any:
+        """Create a true coil; numeric public mm become database cm only here."""
+        try:
+            component_definition = document.ComponentDefinition
+            plane = self._work_plane_for_plane(component_definition, "XZ", 0)
+            sketch = component_definition.Sketches.Add(plane)
+            geometry = self.app.TransientGeometry
+            points = [
+                sketch.SketchPoints.Add(
+                    sketch.ModelToSketchSpace(geometry.CreatePoint(mm_to_cm(r), 0, mm_to_cm(z))),
+                    False,
+                )
+                for r, z in operation.profile_rz_mm
+            ]
+            for index, start in enumerate(points):
+                sketch.SketchLines.AddByTwoPoints(start, points[(index + 1) % len(points)])
+            for point in points:
+                sketch.GeometricConstraints.AddGround(point)
+            profile = sketch.Profiles.AddForSolid()
+            axis = component_definition.WorkAxes.AddFixed(
+                geometry.CreatePoint(0, 0, 0), geometry.CreateUnitVector(0, 0, 1), False
+            )
+            feature = component_definition.Features.CoilFeatures.AddByPitchAndRevolution(
+                profile, axis, mm_to_cm(operation.pitch_mm), operation.revolutions,
+                self._constant(
+                    "kJoinOperation" if operation.operation == "join" else "kCutOperation"
+                ),
+                operation.reverse_axis, operation.clockwise, "0 deg",
+                False, "90 deg", "90 deg", False, "90 deg", "90 deg",
+            )
+            _try_set_attribute(axis, "Visible", False)
+            _try_set_attribute(sketch, "Visible", False)
+            _try_set_attribute(feature, "Name", f"coil {operation.operation}")
+            return feature
+        except Exception as exc:
+            raise InventorGeometryError(
+                f"Could not create coil {operation.operation} with pitch {operation.pitch_mm:g} mm "
+                f"and {operation.revolutions:g} revolutions. Original COM error: {exc}"
+            ) from exc
+
     def _extent_direction(self, direction: str) -> int:
         if direction == "positive":
             return self._constant("kPositiveExtentDirection")
@@ -633,9 +978,13 @@ class InventorBackend:
         if value is None:
             raise InventorGeometryError(
                 f"Inventor constant {name} is unavailable. "
-                "Try clearing the win32com gen_py cache."
+                "Run doctor and check the local Inventor type library registration."
             )
         return int(value)
+
+    def _optional_constant(self, name: str, default: int) -> int:
+        value = getattr(self.constants, name, None)
+        return default if value is None else int(value)
 
 
 def _try_set_attribute(target: Any, name: str, value: object) -> bool:
@@ -644,6 +993,72 @@ def _try_set_attribute(target: Any, name: str, value: object) -> bool:
     except Exception:
         return False
     return True
+
+
+def _cast_to(target: Any, interface: str) -> Any:
+    """Cast an early-bound COM wrapper to a derived interface; no-op if unavailable."""
+
+    try:
+        win32_client = cast(Any, import_module("win32com.client"))
+        return win32_client.CastTo(target, interface)
+    except Exception:
+        return target
+
+
+def _set_name_value(options: Any, name: str, value: object) -> None:
+    """Set an existing entry of an Inventor NameValueMap."""
+
+    try:
+        options.SetValue(name, value)
+    except AttributeError:
+        # Late-bound NameValueMap: Value is a parameterized property, so put it directly.
+        pythoncom = cast(Any, import_module("pythoncom"))
+        dispid = options._oleobj_.GetIDsOfNames("Value")
+        options._oleobj_.Invoke(dispid, 0, pythoncom.DISPATCH_PROPERTYPUT, 0, name, value)
+
+
+def _capture_inventor_exit_wait(app: Any) -> tuple[Any, Any] | None:
+    """Open only a synchronization handle; missing window/API support is harmless."""
+    try:
+        hwnd = int(app.MainFrameHWND)
+        if not hwnd:
+            return None
+        win32process = import_module("win32process")
+        win32api = import_module("win32api")
+        win32event = import_module("win32event")
+        _, process_id = win32process.GetWindowThreadProcessId(hwnd)
+        # SYNCHRONIZE permits waiting, with no permission to terminate the process.
+        handle = win32api.OpenProcess(0x00100000, False, process_id)
+        return handle, win32event
+    except Exception:
+        return None
+
+
+def _wait_for_inventor_exit(handle: Any, win32event: Any) -> None:
+    """Allow normal shutdown to finish, bounded to ten seconds without force-killing."""
+    try:
+        result = win32event.WaitForSingleObject(handle, 10_000)
+    except Exception as exc:
+        warnings.warn(
+            f"Inventor Quit succeeded, but waiting for process exit failed: {exc}",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return
+    if result == win32event.WAIT_TIMEOUT:
+        warnings.warn(
+            "Inventor Quit succeeded, but its process did not exit within 10 seconds.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+def _available_inventor_constants(win32_client: Any) -> Any:
+    """An existing but empty pywin32 constants object is not a loaded enum set."""
+    constants = getattr(win32_client, "constants", None)
+    if getattr(constants, "kPartDocumentObject", None) == PART_DOCUMENT_TYPE:
+        return constants
+    return _inventor_fallback_constants()
 
 
 def _inventor_fallback_constants() -> Any:
@@ -655,8 +1070,11 @@ def _inventor_fallback_constants() -> Any:
         kJoinOperation=JOIN_OPERATION,
         kCutOperation=CUT_OPERATION,
         kPositiveExtentDirection=POSITIVE_EXTENT_DIRECTION,
-        kNegativeExtentDirection=20994,
-        kSymmetricExtentDirection=20995,
+        kNegativeExtentDirection=NEGATIVE_EXTENT_DIRECTION,
+        kSymmetricExtentDirection=SYMMETRIC_EXTENT_DIRECTION,
+        kCircleCurve=CIRCLE_CURVE_TYPE,
+        kFileBrowseIOMechanism=FILE_BROWSE_IO_MECHANISM,
+        kTextUnits=11346,
     )
 
 

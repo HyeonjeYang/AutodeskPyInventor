@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from numbers import Real
 from pathlib import Path
-from typing import Literal, Mapping, TypeAlias, cast
+from typing import Literal, TypeAlias, cast
 
 from .constants import PUBLIC_UNIT
 from .exceptions import InventorPlanError, InventorValidationError
@@ -16,7 +19,11 @@ JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 PlaneName: TypeAlias = Literal["XY", "YZ", "XZ"]
 FeatureOperation: TypeAlias = Literal["join", "cut"]
 ExtentDirection: TypeAlias = Literal["positive", "negative"]
-ParameterTarget: TypeAlias = Literal["extent"]
+# extent: an extrude distance; diameter: the sketch circle of a circle extrude;
+# distance: the setback of a chamfer.
+ParameterTarget: TypeAlias = Literal["extent", "diameter", "distance", "pitch", "revolutions"]
+PARAMETER_TARGETS: tuple[str, ...] = ("extent", "diameter", "distance", "pitch", "revolutions")
+TypedParameterUnits: TypeAlias = Literal["mm", "ul", "deg", "text"]
 
 
 def _clean_number(value: float) -> int | float:
@@ -32,6 +39,111 @@ def _path_text(path: str | Path | None) -> str:
     if path is None:
         return "<not provided>"
     return str(path).replace("\\", "/")
+
+
+@dataclass(frozen=True)
+class TypedParameter:
+    """An explicitly typed literal; legacy FeaturePlan.parameters stays mm-only."""
+
+    value: float | str
+    units: TypedParameterUnits
+
+    def __post_init__(self) -> None:
+        if self.units not in ("mm", "ul", "deg", "text"):
+            raise InventorPlanError(f"Unsupported typed parameter units={self.units!r}.")
+        if self.units == "text":
+            if not isinstance(self.value, str):
+                raise InventorPlanError("Text parameter value must be a string.")
+        else:
+            if isinstance(self.value, bool) or not isinstance(self.value, Real):
+                raise InventorPlanError("Numeric typed parameter value must be a number.")
+            value = float(self.value)
+            if not math.isfinite(value):
+                raise InventorPlanError("Numeric typed parameter value must be finite.")
+            object.__setattr__(self, "value", value)
+
+    def to_dict(self) -> dict[str, JsonValue]:
+        return {
+            "value": self.value if isinstance(self.value, str) else _clean_number(self.value),
+            "units": self.units,
+        }
+
+
+@dataclass(frozen=True)
+class Coil:
+    """Natural-ended coil about global +Z, from a closed radial/axial polygon.
+
+    Points are (radius_mm, z_mm), with implicit closure and no point on the axis.
+    Profile changes require regenerating the operation. Pitch and revolutions may
+    use ParameterBinding; clockwise rotation and axis reversal are independent.
+    """
+
+    profile_rz_mm: tuple[tuple[float, float], ...]
+    pitch_mm: float
+    revolutions: float
+    operation: FeatureOperation = "join"
+    clockwise: bool = False
+    reverse_axis: bool = False
+
+    def __post_init__(self) -> None:
+        if len(self.profile_rz_mm) < 3:
+            raise InventorPlanError("Coil requires at least three profile points.")
+        points = tuple(
+            (positive_mm("coil radius", r), numeric_mm("coil z", z))
+            for r, z in self.profile_rz_mm
+        )
+        if len(set(points)) != len(points):
+            raise InventorPlanError(
+                "Coil profile must omit repeated points and implicit closing point."
+            )
+        area_twice = sum(
+            a[0] * b[1] - b[0] * a[1]
+            for a, b in zip(points, points[1:] + points[:1], strict=True)
+        )
+        if area_twice == 0:
+            raise InventorPlanError("Coil profile must have nonzero area.")
+        for i, a in enumerate(points):
+            b = points[(i + 1) % len(points)]
+            for j in range(i + 1, len(points)):
+                if j == i + 1 or (i == 0 and j == len(points) - 1):
+                    continue
+                c, d = points[j], points[(j + 1) % len(points)]
+                if _coil_segments_intersect(a, b, c, d):
+                    raise InventorPlanError("Coil profile must not self-intersect.")
+        object.__setattr__(self, "profile_rz_mm", points)
+        object.__setattr__(self, "pitch_mm", positive_mm("pitch_mm", self.pitch_mm))
+        turns = numeric_mm("revolutions", self.revolutions)
+        if turns <= 0:
+            raise InventorPlanError("Coil revolutions must be positive.")
+        object.__setattr__(self, "revolutions", turns)
+        if self.operation not in ("join", "cut"):
+            raise InventorPlanError("Coil operation must be 'join' or 'cut'.")
+        if type(self.clockwise) is not bool or type(self.reverse_axis) is not bool:
+            raise InventorPlanError("Coil clockwise and reverse_axis must be booleans.")
+
+    def to_dict(self) -> dict[str, JsonValue]:
+        return {
+            "type": "coil",
+            "profile_rz": [[_clean_number(r), _clean_number(z)] for r, z in self.profile_rz_mm],
+            "pitch": _clean_number(self.pitch_mm),
+            "revolutions": _clean_number(self.revolutions),
+            "operation": self.operation,
+            "clockwise": self.clockwise,
+            "reverse_axis": self.reverse_axis,
+        }
+
+
+def _coil_segments_intersect(
+    a: tuple[float, float], b: tuple[float, float],
+    c: tuple[float, float], d: tuple[float, float],
+) -> bool:
+    def cross(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    if (max(a[0], b[0]) < min(c[0], d[0]) or max(c[0], d[0]) < min(a[0], b[0])
+            or max(a[1], b[1]) < min(c[1], d[1]) or max(c[1], d[1]) < min(a[1], b[1])):
+        return False
+    return cross(a, b, c) * cross(a, b, d) <= 0 and cross(c, d, a) * cross(c, d, b) <= 0
 
 
 @dataclass(frozen=True)
@@ -374,6 +486,41 @@ class Shell:
 
 
 @dataclass(frozen=True)
+class CircularEdgeChamfer:
+    """Equal-distance (45 degree) chamfer on an existing circular edge.
+
+    The edge is selected geometrically after the preceding features run: a circle
+    of ``edge_diameter_mm`` whose center is ``(x_mm, y_mm, z_mm)`` and whose axis
+    is parallel to Z. Use it for bore entry chamfers that extrudes cannot express.
+    """
+
+    edge_diameter_mm: float
+    z_mm: float
+    distance_mm: float
+    x_mm: float = 0.0
+    y_mm: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "edge_diameter_mm", positive_mm("edge_diameter_mm", self.edge_diameter_mm)
+        )
+        object.__setattr__(self, "z_mm", numeric_mm("z_mm", self.z_mm))
+        object.__setattr__(self, "distance_mm", positive_mm("distance_mm", self.distance_mm))
+        object.__setattr__(self, "x_mm", numeric_mm("x_mm", self.x_mm))
+        object.__setattr__(self, "y_mm", numeric_mm("y_mm", self.y_mm))
+
+    def to_dict(self) -> dict[str, JsonValue]:
+        return {
+            "type": "circular_edge_chamfer",
+            "edge_diameter": _clean_number(self.edge_diameter_mm),
+            "x": _clean_number(self.x_mm),
+            "y": _clean_number(self.y_mm),
+            "z": _clean_number(self.z_mm),
+            "distance": _clean_number(self.distance_mm),
+        }
+
+
+@dataclass(frozen=True)
 class ParameterBinding:
     """Bind one generated feature property to an Inventor expression."""
 
@@ -384,7 +531,7 @@ class ParameterBinding:
     def __post_init__(self) -> None:
         if self.operation_index < 0:
             raise InventorPlanError("ParameterBinding operation_index must be non-negative.")
-        if self.target != "extent":
+        if self.target not in PARAMETER_TARGETS:
             raise InventorPlanError(f"Unsupported parameter target={self.target!r}.")
         if not self.expression.strip():
             raise InventorPlanError("ParameterBinding expression must not be empty.")
@@ -398,7 +545,8 @@ class ParameterBinding:
 
 
 Operation: TypeAlias = (
-    OuterCylinder
+    Coil
+    | OuterCylinder
     | DeferredCenterBore
     | ApplyDeferredBores
     | RectangleExtrude
@@ -408,7 +556,27 @@ Operation: TypeAlias = (
     | AnnularSectorExtrude
     | ProfileExtrude
     | Shell
+    | CircularEdgeChamfer
 )
+
+# Which feature property each binding target may address, per operation type.
+_EXTENT_TARGET_TYPES = (
+    OuterCylinder,
+    RectangleExtrude,
+    CircleExtrude,
+    OrientedRectangleExtrude,
+    PolygonExtrude,
+    AnnularSectorExtrude,
+    ProfileExtrude,
+    Shell,
+)
+_BINDABLE_TYPES: dict[str, tuple[type, ...]] = {
+    "extent": _EXTENT_TARGET_TYPES,
+    "diameter": (OuterCylinder, CircleExtrude),
+    "distance": (CircularEdgeChamfer,),
+    "pitch": (Coil,),
+    "revolutions": (Coil,),
+}
 
 
 @dataclass
@@ -460,7 +628,7 @@ class EnclosurePlan:
         )
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, JsonValue]) -> "EnclosurePlan":
+    def from_dict(cls, data: Mapping[str, JsonValue]) -> EnclosurePlan:
         name = data.get("name")
         units = data.get("units", PUBLIC_UNIT)
         parameters = data.get("parameters", {})
@@ -487,7 +655,7 @@ class EnclosurePlan:
         )
 
     @classmethod
-    def from_json(cls, value: str) -> "EnclosurePlan":
+    def from_json(cls, value: str) -> EnclosurePlan:
         raw = json.loads(value)
         if not isinstance(raw, dict):
             raise InventorPlanError("EnclosurePlan JSON must decode to an object.")
@@ -550,6 +718,7 @@ class FeaturePlan:
     parameters: dict[str, float] = field(default_factory=dict)
     parameter_bindings: list[ParameterBinding] = field(default_factory=list)
     units: Literal["mm"] = PUBLIC_UNIT
+    typed_parameters: dict[str, TypedParameter] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.name = self.name.strip()
@@ -558,8 +727,11 @@ class FeaturePlan:
         if self.units != PUBLIC_UNIT:
             raise InventorPlanError(f"FeaturePlan units={self.units!r} must be 'mm'.")
         self.operations = list(self.operations)
+        if any(isinstance(value, bool) for value in self.parameters.values()):
+            raise InventorPlanError("FeaturePlan parameter values must not be booleans.")
         self.parameters = {str(key): float(value) for key, value in self.parameters.items()}
         self.parameter_bindings = list(self.parameter_bindings)
+        self.typed_parameters = dict(self.typed_parameters)
         self.validate()
 
     @property
@@ -568,16 +740,17 @@ class FeaturePlan:
 
         return tuple(self.operations)
 
-    def add_operation(self, operation: Operation) -> "FeaturePlan":
+    def add_operation(self, operation: Operation) -> FeaturePlan:
         return FeaturePlan(
             name=self.name,
             operations=[*self.operations, operation],
             parameters=self.parameters,
             parameter_bindings=self.parameter_bindings,
             units=self.units,
+            typed_parameters=self.typed_parameters,
         )
 
-    def append_plan(self, other: "FeaturePlan") -> "FeaturePlan":
+    def append_plan(self, other: FeaturePlan) -> FeaturePlan:
         if self.units != other.units:
             raise InventorPlanError("Cannot append plans that use different units.")
         return FeaturePlan(
@@ -596,9 +769,18 @@ class FeaturePlan:
                 ],
             ],
             units=self.units,
+            typed_parameters={**self.typed_parameters, **other.typed_parameters},
         )
 
     def validate(self) -> None:
+        for name, specification in self.typed_parameters.items():
+            if (
+                not isinstance(name, str) or not name.strip()
+                or not isinstance(specification, TypedParameter)
+            ):
+                raise InventorPlanError("Typed parameters require names and TypedParameter values.")
+            if name in self.parameters:
+                raise InventorPlanError(f"Parameter {name!r} appears in both parameter mappings.")
         for name, value in self.parameters.items():
             if not name or isinstance(value, bool):
                 raise InventorPlanError("FeaturePlan parameter names and values must be valid.")
@@ -607,6 +789,12 @@ class FeaturePlan:
             if binding.operation_index >= len(self.operations):
                 raise InventorPlanError(
                     f"ParameterBinding operation_index={binding.operation_index} is out of range."
+                )
+            bound_operation = self.operations[binding.operation_index]
+            if not isinstance(bound_operation, _BINDABLE_TYPES[binding.target]):
+                raise InventorPlanError(
+                    f"ParameterBinding target={binding.target!r} cannot bind operation "
+                    f"{binding.operation_index} ({bound_operation.to_dict()['type']})."
                 )
 
         outer_diameters: list[float] = []
@@ -645,7 +833,8 @@ class FeaturePlan:
                 | OrientedRectangleExtrude
                 | PolygonExtrude
                 | AnnularSectorExtrude
-                | ProfileExtrude,
+                | ProfileExtrude
+                | Coil,
             ):
                 if operation.operation == "cut" and not saw_solid:
                     raise InventorPlanError(f"operation {index} cut requires a preceding solid.")
@@ -654,6 +843,11 @@ class FeaturePlan:
             elif isinstance(operation, Shell):
                 if not saw_solid:
                     raise InventorPlanError(f"operation {index} shell requires a preceding solid.")
+            elif isinstance(operation, CircularEdgeChamfer):
+                if not saw_solid:
+                    raise InventorPlanError(
+                        f"operation {index} circular_edge_chamfer requires a preceding solid."
+                    )
             else:
                 raise InventorPlanError(
                     f"operation {index} has unsupported type {type(operation)!r}."
@@ -684,6 +878,10 @@ class FeaturePlan:
             result["parameters"] = {
                 key: _clean_number(value) for key, value in self.parameters.items()
             }
+        if self.typed_parameters:
+            result["typed_parameters"] = {
+                key: specification.to_dict() for key, specification in self.typed_parameters.items()
+            }
         if self.parameter_bindings:
             result["parameter_bindings"] = [
                 binding.to_dict() for binding in self.parameter_bindings
@@ -702,6 +900,9 @@ class FeaturePlan:
     ) -> str:
         self.validate()
         lines = [f"FeaturePlan: {self.name}", f"units: {self.units}", "operations:"]
+        if self.typed_parameters:
+            typed_json = json.dumps(self.to_dict()["typed_parameters"], sort_keys=True)
+            lines.insert(2, f"typed_parameters: {typed_json}")
         operation_number = 1
         lines.append(
             "  "
@@ -712,7 +913,15 @@ class FeaturePlan:
         last_bore: DeferredCenterBore | None = None
 
         for operation in self.operations:
-            if isinstance(operation, OuterCylinder):
+            if isinstance(operation, Coil):
+                lines.append(
+                    f"  {operation_number}. coil_{operation.operation}(axis=\"+Z\", "
+                    f"profile_points={len(operation.profile_rz_mm)}, pitch={operation.pitch_mm:g}, "
+                    f"revolutions={operation.revolutions:g}, clockwise={operation.clockwise}, "
+                    f"reverse_axis={operation.reverse_axis}, ends=\"natural\")"
+                )
+                operation_number += 1
+            elif isinstance(operation, OuterCylinder):
                 lines.append(
                     "  "
                     f'{operation_number}. sketch_circle(plane="XY", '
@@ -838,6 +1047,16 @@ class FeaturePlan:
                     f"thickness={_format_number(operation.thickness_mm)})"
                 )
                 operation_number += 1
+            elif isinstance(operation, CircularEdgeChamfer):
+                lines.append(
+                    "  "
+                    f"{operation_number}. chamfer_circular_edge("
+                    f"diameter={_format_number(operation.edge_diameter_mm)}, "
+                    f"center=({_format_number(operation.x_mm)},{_format_number(operation.y_mm)},"
+                    f"{_format_number(operation.z_mm)}), "
+                    f"distance={_format_number(operation.distance_mm)})"
+                )
+                operation_number += 1
 
         if include_save:
             lines.append(f"  {operation_number}. save()")
@@ -851,7 +1070,7 @@ class FeaturePlan:
         ]
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, JsonValue]) -> "FeaturePlan":
+    def from_dict(cls, data: Mapping[str, JsonValue]) -> FeaturePlan:
         name = data.get("name")
         units = data.get("units", PUBLIC_UNIT)
         if not isinstance(name, str):
@@ -880,6 +1099,20 @@ class FeaturePlan:
         ):
             raise InventorPlanError("FeaturePlan parameters must be numeric.")
         raw_bindings = data.get("parameter_bindings", [])
+        raw_typed = data.get("typed_parameters", {})
+        if not isinstance(raw_typed, dict):
+            raise InventorPlanError("FeaturePlan typed_parameters must be an object.")
+        typed_parameters: dict[str, TypedParameter] = {}
+        for parameter_name, specification in raw_typed.items():
+            if not isinstance(parameter_name, str) or not isinstance(specification, dict):
+                raise InventorPlanError("Invalid typed parameter specification.")
+            value = specification.get("value")
+            units_spec = specification.get("units")
+            if not isinstance(value, str | int | float) or isinstance(value, bool):
+                raise InventorPlanError("Invalid typed parameter value.")
+            typed_parameters[parameter_name] = TypedParameter(
+                value=value, units=cast(TypedParameterUnits, units_spec)
+            )
         if not isinstance(raw_bindings, list):
             raise InventorPlanError("FeaturePlan parameter_bindings must be a list.")
         bindings: list[ParameterBinding] = []
@@ -892,14 +1125,14 @@ class FeaturePlan:
             if (
                 isinstance(operation_index, bool)
                 or not isinstance(operation_index, int)
-                or target != "extent"
+                or target not in PARAMETER_TARGETS
                 or not isinstance(expression, str)
             ):
                 raise InventorPlanError("Invalid FeaturePlan parameter binding.")
             bindings.append(
                 ParameterBinding(
                     operation_index=operation_index,
-                    target="extent",
+                    target=cast(ParameterTarget, target),
                     expression=expression,
                 )
             )
@@ -910,10 +1143,11 @@ class FeaturePlan:
             operations=operations,
             parameters={key: float(value) for key, value in raw_parameters.items()},
             parameter_bindings=bindings,
+            typed_parameters=typed_parameters,
         )
 
     @classmethod
-    def from_json(cls, value: str) -> "FeaturePlan":
+    def from_json(cls, value: str) -> FeaturePlan:
         raw = json.loads(value)
         if not isinstance(raw, dict):
             raise InventorPlanError("FeaturePlan JSON must decode to an object.")
@@ -922,6 +1156,26 @@ class FeaturePlan:
 
 def operation_from_dict(data: Mapping[str, JsonValue]) -> Operation:
     operation_type = data.get("type")
+    if operation_type == "coil":
+        raw_points = data.get("profile_rz")
+        if not isinstance(raw_points, list):
+            raise InventorPlanError("Coil profile_rz must be a list.")
+        points: list[tuple[float, float]] = []
+        for point in raw_points:
+            if not isinstance(point, list) or len(point) != 2:
+                raise InventorPlanError("Coil profile_rz requires coordinate pairs.")
+            points.append((
+                float(_required_number({"value": point[0]}, "value")),
+                float(_required_number({"value": point[1]}, "value")),
+            ))
+        return Coil(
+            profile_rz_mm=tuple(points),
+            pitch_mm=float(_required_number(data, "pitch")),
+            revolutions=float(_required_number(data, "revolutions")),
+            operation=cast(FeatureOperation, data.get("operation", "join")),
+            clockwise=cast(bool, data.get("clockwise", False)),
+            reverse_axis=cast(bool, data.get("reverse_axis", False)),
+        )
     if operation_type == "outer_cylinder":
         return OuterCylinder(
             diameter_mm=float(_required_number(data, "diameter")),
@@ -1021,6 +1275,14 @@ def operation_from_dict(data: Mapping[str, JsonValue]) -> Operation:
             outer_height_mm=float(_required_number(data, "outer_height")),
             thickness_mm=float(_required_number(data, "thickness")),
             open_face=cast(Literal["top"], data.get("open_face", "top")),
+        )
+    if operation_type == "circular_edge_chamfer":
+        return CircularEdgeChamfer(
+            edge_diameter_mm=float(_required_number(data, "edge_diameter")),
+            x_mm=float(_required_number(data, "x")),
+            y_mm=float(_required_number(data, "y")),
+            z_mm=float(_required_number(data, "z")),
+            distance_mm=float(_required_number(data, "distance")),
         )
     raise InventorPlanError(f"Unsupported operation type={operation_type!r}.")
 

@@ -7,11 +7,13 @@ import os
 import platform
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
 from typing import Any, Sequence, cast
 
-from .app import connect
+from .app import InventorApp, connect
 from .assembly import Assembly, EnclosureAssemblyPlan
 from .constants import WINDOWS_OS_NAME
 from .documents import find_standard_part_template
@@ -319,8 +321,9 @@ def run(args: argparse.Namespace) -> int:
 
     if isinstance(plan, EnclosureAssemblyPlan):
         plan.validate_for_execution()
-        assembly = Assembly.from_plan(app=connect(visible=args.visible), plan=plan)
-        assembly.close()
+        with _inventor_session(visible=args.visible) as app:
+            assembly = Assembly.from_plan(app=app, plan=plan)
+            assembly.close()
         return 0
 
     if isinstance(plan, MultiPartPlan):
@@ -332,16 +335,35 @@ def run(args: argparse.Namespace) -> int:
     if args.output is None:
         raise AutodeskPyInventorError("--output is required unless --dry-run is set.")
 
-    app = connect(visible=args.visible)
-    part = Part.from_plan(app=app, plan=plan, path=args.output, template=args.template)
-    try:
-        part.save()
-        if args.stl is not None:
-            part.export_stl(args.stl)
-    finally:
-        part.close()
+    with _inventor_session(visible=args.visible) as app:
+        part = Part.from_plan(app=app, plan=plan, path=args.output, template=args.template)
+        try:
+            part.save()
+            if args.stl is not None:
+                part.export_stl(args.stl)
+        finally:
+            part.close()
 
     return 0
+
+
+@contextmanager
+def _inventor_session(*, visible: bool) -> Iterator[InventorApp]:
+    """Connect to Inventor and quit it afterwards if this run started it hidden.
+
+    A hidden Inventor launched over COM cannot be reused by the next run and keeps
+    running after Python exits. A reused or visible session is left alone.
+    """
+
+    app = connect(visible=visible)
+    try:
+        yield app
+    finally:
+        if not visible:
+            try:
+                app.quit_if_launched()
+            except AutodeskPyInventorError as exc:
+                print(f"warning: {exc}", file=sys.stderr)
 
 
 def _run_enclosure(args: argparse.Namespace, plan: EnclosurePlan) -> int:
@@ -350,7 +372,11 @@ def _run_enclosure(args: argparse.Namespace, plan: EnclosurePlan) -> int:
             "--base-output and --lid-output are required unless --dry-run is set."
         )
 
-    app = connect(visible=args.visible)
+    with _inventor_session(visible=args.visible) as app:
+        return _build_enclosure(app, args, plan)
+
+
+def _build_enclosure(app: InventorApp, args: argparse.Namespace, plan: EnclosurePlan) -> int:
     parts: list[Part] = []
     documents = [
         (plan.base, args.base_output, args.base_stl),
@@ -381,7 +407,11 @@ def _run_multipart(args: argparse.Namespace, plan: MultiPartPlan) -> int:
         raise AutodeskPyInventorError(
             "--output-dir is required unless --dry-run is set."
         )
-    app = connect(visible=args.visible)
+    with _inventor_session(visible=args.visible) as app:
+        return _build_multipart(app, args, plan)
+
+
+def _build_multipart(app: InventorApp, args: argparse.Namespace, plan: MultiPartPlan) -> int:
     parts: list[Part] = []
     try:
         for name, part_plan in plan.parts.items():
@@ -434,10 +464,12 @@ def run_doctor(*, strict: bool = False) -> int:
 
     app: Any | None = None
     constants: Any | None = None
+    connection: InventorApp | None = None
     if is_windows and win32_client is not None:
         try:
-            app = win32_client.gencache.EnsureDispatch("Inventor.Application")
-            constants = win32_client.constants
+            connection = connect(visible=False)
+            app = connection.raw
+            constants = connection.backend.constants
             add_check("Inventor COM", "connected", True)
         except Exception:
             add_check(
@@ -491,6 +523,13 @@ def run_doctor(*, strict: bool = False) -> int:
         "Current directory is not writable. Choose another output directory.",
     )
 
+    # The shared connection tracks ownership and preserves reused user sessions.
+    if connection is not None:
+        try:
+            connection.quit_if_launched()
+        except Exception:
+            pass
+
     print("\n".join(lines))
     return 1 if strict and not all(checks) else 0
 
@@ -507,9 +546,12 @@ def _inventor_version(app: Any | None) -> str | None:
     if app is None:
         return None
     for attribute in ("SoftwareVersion", "Version"):
-        value = getattr(app, attribute, None)
-        if value:
-            return str(value)
+        try:
+            value = getattr(app, attribute, None)
+            if value:
+                return str(value)
+        except Exception:
+            continue
     return None
 
 

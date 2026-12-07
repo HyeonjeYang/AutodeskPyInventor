@@ -50,6 +50,23 @@ autodesk-pyinventor disk --od 80 --id 25 --thickness 8 --dry-run --json
 
 Run `autodesk-pyinventor <command> --help` for each command's full argument list.
 
+## Geometry and verification
+
+`rounded_plate_plan` and `rounded_frame_plan` create exact circular corners using
+the existing feature operations. Frame openings are checked at curved corners as
+well as along their width and height.
+
+`TypedParameter` supports millimeters, unitless values, degrees, and literal text.
+`Coil` adds a native coil about global Z, with bindable pitch and revolution count.
+Existing millimeter parameter dictionaries and plan JSON remain supported.
+
+Use `Part.inspect()` for read-only solid counts, tight bounds, and volume in mm/mm³.
+`inspect_stl()` reads binary or ASCII STL without Inventor; `require_stl_size()`
+compares its unitless coordinates against expected millimeter dimensions.
+
+See [modeling and verification](docs/modeling.md) for examples and the limits of
+these checks. Local recovery behavior is documented in [COM quirks](docs/quirks.md).
+
 ---
 
 ## Built for AI Coding Agents
@@ -107,6 +124,7 @@ See [docs/troubleshooting.md](docs/troubleshooting.md) if `doctor` reports a pro
 - [examples/](examples/) — short single-file usage scripts.
 - [projects/micro_drone_project/](projects/micro_drone_project/) — a full demo build (multi-part, assembly, print guide).
 - [docs/](docs/) — design notes, Inventor COM quirks, troubleshooting, architecture notes.
+- [AGENTS.md](AGENTS.md) — working rules for AI coding agents (verification, Inventor sessions).
 - [tests/](tests/) — `unit/` (no Inventor required) and `integration/` (opt-in, needs Inventor).
 
 ---
@@ -115,6 +133,8 @@ See [docs/troubleshooting.md](docs/troubleshooting.md) if `doctor` reports a pro
 
 - No secrets, credentials, or telemetry are used anywhere in this project.
 - Generated CAD artifacts (`.ipt`, `.iam`, `.stl`, etc.) and the `generated/` folder are git-ignored — nothing you build locally gets committed.
+- Local error logs, `.env` files, and common private-key files are ignored. Ignore
+  rules do not remove files already tracked by Git; inspect the staged diff before committing.
 - This library only automates the local Inventor COM application; it makes no network calls.
 
 ---
